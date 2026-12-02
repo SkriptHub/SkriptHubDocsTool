@@ -6,23 +6,23 @@ import ch.njol.skript.doc.*
 import ch.njol.skript.lang.ExpressionInfo
 import ch.njol.skript.lang.SkriptEventInfo
 import ch.njol.skript.lang.SyntaxElementInfo
-import ch.njol.skript.lang.function.JavaFunction
 import ch.njol.skript.registrations.Classes
 import ch.njol.util.StringUtils
 import net.skripthub.docstool.modals.DocumentationEntryNode
 import net.skripthub.docstool.modals.SyntaxData
+import net.skripthub.docstool.utils.HtmlCleaner
 import net.skripthub.docstool.utils.ReflectionUtils
 import org.bukkit.ChatColor
 import org.bukkit.command.CommandSender
 import org.bukkit.event.Cancellable
 import org.skriptlang.skript.bukkit.lang.eventvalue.EventValue
-import org.skriptlang.skript.bukkit.lang.eventvalue.EventValueRegistry
 import org.skriptlang.skript.lang.entry.EntryValidator
 import org.skriptlang.skript.lang.entry.EntryValidator.EntryValidatorBuilder
 import org.skriptlang.skript.lang.structure.StructureInfo
 import java.lang.reflect.Field
 import java.util.*
 import java.util.function.Function
+import ch.njol.skript.lang.function.Function as SkriptFunction
 
 class GenerateSyntax {
 
@@ -70,7 +70,7 @@ class GenerateSyntax {
             return data
         }
 
-        fun generateSyntaxFromEvent(info: SkriptEventInfo<*>, eventValueRegistry: EventValueRegistry, sender: CommandSender?): SyntaxData? {
+        fun generateSyntaxFromEvent(info: SkriptEventInfo<*>, eventValueRegistryElements: List<EventValue<*, *>>, sender: CommandSender?): SyntaxData? {
             if (info.description != null && info.description.contentEquals(SkriptEventInfo.NO_DOC)) {
                 return null
             }
@@ -81,7 +81,7 @@ class GenerateSyntax {
                 else -> info.id
             }
             data.description = cleanHTML(info.description)
-            data.examples = cleanHTML(info.examples)
+            data.examples = cleanSampleCode(info.examples)
             data.since = if (!info.since.isNullOrEmpty()) info.since?.map { cleanHTML(it).toString() }?.toTypedArray() else null
             data.cancellable = info.events.filterNotNull().all { Cancellable::class.java.isAssignableFrom(it) }
             data.patterns = cleanSyntaxInfoPatterns(info.patterns).map { "[on] $it" }.toTypedArray()
@@ -92,7 +92,12 @@ class GenerateSyntax {
             val eventValuesStrings = ArrayList<String>()
 
             for (eventClass in info.events) {
-                val eventValues = eventValueRegistry.elements(eventClass)
+                // eventValueRegistry.elements(eventClass) does not capture all possible
+                // event values for an eventClass. We need to also check the eventValue's event
+                // class and see if it assignable from the current eventClass.
+                val eventValues = eventValueRegistryElements.filter {
+                    eventValue -> eventClass.isAssignableFrom(eventValue.eventClass()) ||
+                        eventValue.eventClass().isAssignableFrom(eventClass) } .toList()
 
                 for (eventValue in eventValues)
                 {
@@ -114,7 +119,7 @@ class GenerateSyntax {
             }
 
             if (eventValuesStrings.isNotEmpty()) {
-                data.eventValues = eventValuesStrings.sortedBy { it }.toTypedArray()
+                data.eventValues = eventValuesStrings.distinct().sortedBy { it }.toTypedArray()
             }
 
             return data
@@ -136,8 +141,8 @@ class GenerateSyntax {
                 else -> info.c.simpleName
             }
             data.description = cleanHTML(info.description as? Array<String>)
-            data.examples = cleanHTML(info.examples as? Array<String>)
-            data.usage = cleanHTML(info.usage as? Array<String>)
+            data.examples = cleanSampleCode(info.examples as? Array<String>)
+            data.usage = cleanSampleCode(info.usage as? Array<String>)
             data.since = if (!info.since.isNullOrBlank()) arrayOf(cleanHTML(info.since)!!) else null
             // TODO: implement keywords when skript does
             val changer = info.changer
@@ -163,13 +168,18 @@ class GenerateSyntax {
             return data
         }
 
-        fun generateSyntaxFromFunctionInfo(info: JavaFunction<*>) : SyntaxData {
+        fun generateSyntaxFromFunctionInfo(info: SkriptFunction<*>) : SyntaxData {
             val data = SyntaxData()
             data.name = info.name
             data.id = "function_" + info.name
-            data.description = cleanHTML(info.description)
-            data.examples = cleanHTML(info.examples)
-            data.keywords = info.keywords
+
+            if (info is Documentable) {
+                data.description = cleanHTML(info.description().toTypedArray())
+                data.examples = cleanSampleCode(info.examples().toTypedArray())
+                data.keywords = info.keywords().toTypedArray()
+                data.requiredPlugins = cleanHTML(info.requires().toTypedArray())
+                data.since = cleanHTML(info.since().toTypedArray())
+            }
 
             val parametersString = StringBuilder("${info.name}(")
             if (!info.parameters.isNullOrEmpty()) {
@@ -178,10 +188,6 @@ class GenerateSyntax {
             parametersString.append(")")
 
             data.patterns = cleanSyntaxInfoPatterns(arrayOf(parametersString.toString()), true)
-            val sinceString = cleanHTML(info.since)
-            if (sinceString != null) {
-                data.since = arrayOf(sinceString)
-            }
             val infoReturnType = info.returnType
             if (infoReturnType != null) {
                 data.returnType =
@@ -269,7 +275,7 @@ class GenerateSyntax {
                 exampleString -> combinedExamples.add(exampleString)
             }
 
-            return if (combinedExamples.filterNotNull().isEmpty()) null else cleanHTML(combinedExamples.filterNotNull().toTypedArray())
+            return if (combinedExamples.filterNotNull().isEmpty()) null else cleanSampleCode(combinedExamples.filterNotNull().toTypedArray())
         }
 
         private fun cleanSyntaxInfoPatterns(patterns: Array<String>, isFunctionPattern: Boolean = false): Array<String> {
@@ -307,15 +313,19 @@ class GenerateSyntax {
 
         private fun cleanHTML(string: String?): String? {
             if (string.isNullOrBlank()) return string
-            return string
-                .replace("""<.+?>(.+?)</.+?>""".toRegex(), "$1")
-                .replace("&lt;", "<")
-                .replace("&gt;", ">")
+            return HtmlCleaner.cleanText(string)
         }
 
         private fun cleanHTML(strings: Array<String>?): Array<String>? {
             if (strings.isNullOrEmpty()) return null
-            return strings.mapNotNull(::cleanHTML).toTypedArray()
+            return HtmlCleaner.cleanTextLines(strings)
+        }
+
+        // For text shown as sample code (examples, usage), which can contain Skript/MiniMessage formatting tags but
+        // shouldn't contain HTML.
+        private fun cleanSampleCode(strings: Array<String>?): Array<String>? {
+            if (strings.isNullOrEmpty()) return null
+            return strings.map(HtmlCleaner::cleanSampleCode).toTypedArray()
         }
 
         private fun grabCodeName(classObj: Class<*>): String? {

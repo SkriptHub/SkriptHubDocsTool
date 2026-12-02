@@ -16,22 +16,32 @@ import org.bukkit.command.CommandSender
 import org.bukkit.plugin.Plugin
 import org.bukkit.plugin.java.JavaPlugin
 import org.skriptlang.skript.bukkit.lang.eventvalue.EventValueRegistry
+import org.skriptlang.skript.docs.Origin
+import org.skriptlang.skript.common.function.DefaultFunction
+import ch.njol.skript.lang.function.Function as SkriptFunction
 import java.io.*
 
 
 class BuildDocs(private val instance: JavaPlugin, private val sender: CommandSender?) : Runnable{
 
-    private var addonMap: HashMap<String, AddonData> = hashMapOf()
+    private var addonsByPackage: HashMap<String, AddonData> = hashMapOf()
+    private var addonsByOriginName: HashMap<String, AddonData> = hashMapOf()
 
     // Skript has multiple internal class packages such as ch.njol.skript and org.skriptlang.skript.
     // Since we base the package mapping based off of the entry class, which for Skript lives in the
     // ch.njol.skript package, we don't and can't know about org.skriptlang.skript.
-    // addonPackageMap is a hard coded map of known internal packages so we are always mapping back
+    // packageRemaps is a hard coded map of known internal packages so we are always mapping back
     // to the right addon.
-    private var addonPackageMap: HashMap<String, String> = hashMapOf(
-        "org.skriptlang.skript" to "ch.njol.skript",
-        "Skript" to "ch.njol.skript"
+    private var packageRemaps: HashMap<String, String> = hashMapOf(
+        "org.skriptlang.skript" to "ch.njol.skript"
     )
+
+    private val skrAddonNames: MutableSet<String> = mutableSetOf()
+    private val skrAddonPackages: MutableSet<String> = mutableSetOf()
+
+    private val unattributedSyntax: MutableList<String> = mutableListOf()
+
+    private val skriptOriginName: String = Skript.instance().name()
 
     private val fileType: FileType = JsonFile(false)
 
@@ -42,8 +52,11 @@ class BuildDocs(private val instance: JavaPlugin, private val sender: CommandSen
     override fun run() {
         if (Skript.isAcceptRegistrations())
             return
-        addonMap[Skript::class.java.`package`.name] = AddonData(
-                "Skript", AddonMetadata(Skript.getVersion().toString()))
+
+        val skriptData = AddonData("Skript", AddonMetadata(Skript.getVersion().toString()))
+        addonsByPackage[Skript::class.java.`package`.name] = skriptData
+        addonsByOriginName[skriptOriginName] = skriptData
+
         for (addon in Skript.getAddons()) {
             val packageName = addon.plugin.javaClass.`package`.name
 
@@ -82,6 +95,9 @@ class BuildDocs(private val instance: JavaPlugin, private val sender: CommandSen
                     sender?.sendMessage("[" + ChatColor.DARK_AQUA + "Skript Hub Docs Tool"
                             + ChatColor.RESET + "] " + ChatColor.GREEN + "SKR Docs for ${addon.name} live at plugins/${addon.name}/json-docs.json")
 
+                    skrAddonNames.add(addon.name())
+                    skrAddonPackages.add(packageName)
+
                     continue;
                 }
             } catch (e: Exception) {
@@ -89,30 +105,32 @@ class BuildDocs(private val instance: JavaPlugin, private val sender: CommandSen
             }
 
             // Uses normal Skript docs
-            addonMap[packageName] = AddonData(
+            val addonData = AddonData(
                 addon.name, AddonMetadata(addon.version.toString())
             )
 
+            addonsByPackage[packageName] = addonData
+            addonsByOriginName[addon.name()] = addonData
         }
 
         // Events
         val eventValueRegistry = Skript.instance().registry(EventValueRegistry::class.java)
+        val eventValueRegistryElements = eventValueRegistry.elements()
         for (eventInfoClassUnsafe in Skript.getEvents()){
             val eventInfoClass = eventInfoClassUnsafe as SkriptEventInfo<*>
-            val addonEvents = getAddon(eventInfoClass)?.events ?: continue
-            // TODO Throw error when null
-            addSyntax(addonEvents, GenerateSyntax.generateSyntaxFromEvent(eventInfoClass, eventValueRegistry, sender))
+            val addonEvents = tryToGetAddon(eventInfoClass, "Event")?.events ?: continue
+            addSyntax(addonEvents, GenerateSyntax.generateSyntaxFromEvent(eventInfoClass, eventValueRegistryElements, sender))
         }
 
         // Conditions
         for (syntaxElementInfo in Skript.getConditions()) {
-            val addonConditions = getAddon(syntaxElementInfo)?.conditions ?: continue
+            val addonConditions = tryToGetAddon(syntaxElementInfo, "Condition")?.conditions ?: continue
             addSyntax(addonConditions, GenerateSyntax.generateSyntaxFromSyntaxElementInfo(syntaxElementInfo, sender))
         }
 
         // Effects
         for (syntaxElementInfo in Skript.getEffects()) {
-            val addonEffects = getAddon(syntaxElementInfo)?.effects ?: continue
+            val addonEffects = tryToGetAddon(syntaxElementInfo, "Effect")?.effects ?: continue
             addSyntax(addonEffects, GenerateSyntax.generateSyntaxFromSyntaxElementInfo(syntaxElementInfo, sender))
         }
 
@@ -121,7 +139,7 @@ class BuildDocs(private val instance: JavaPlugin, private val sender: CommandSen
         // such as "Expression X can only be used in event Y"
         val log = SkriptLogger.startParseLogHandler()
         for (info in Skript.getExpressions()) {
-            val addonExpressions = getAddon(info)?.expressions ?: continue
+            val addonExpressions = tryToGetAddon(info, "Expression")?.expressions ?: continue
             addSyntax(addonExpressions, GenerateSyntax.generateSyntaxFromExpression(info, sender))
         }
         log.clear()
@@ -129,31 +147,39 @@ class BuildDocs(private val instance: JavaPlugin, private val sender: CommandSen
 
         // Types
         for (syntaxElementInfo in Classes.getClassInfos()) {
-            val addonTypes = getAddon(syntaxElementInfo)?.types ?: continue
+            val addonTypes = getAddon(syntaxElementInfo)?.types
+            if (addonTypes == null) {
+                recordUnattributedSyntax("Type", syntaxElementInfo.codeName, null, syntaxElementInfo.c)
+                continue
+            }
             addSyntax(addonTypes, GenerateSyntax.generateSyntaxFromClassInfo(syntaxElementInfo))
         }
 
         // Functions
-        for (info in Functions.getJavaFunctions()) {
-            val addonFunctions = getAddon(info.javaClass)?.functions ?: continue
+        for (info in Functions.getFunctions()) {
+            val addonFunctions = getAddon(info)?.functions
+            if (addonFunctions == null) {
+                recordUnattributedSyntax("Function", info.name, (info as? DefaultFunction<*>)?.source()?.name(), info.javaClass)
+                continue
+            }
             addSyntax(addonFunctions, GenerateSyntax.generateSyntaxFromFunctionInfo(info))
         }
 
         // Sections
         for (syntaxElementInfo in Skript.getSections()) {
-            val addonSections = getAddon(syntaxElementInfo)?.sections ?: continue
+            val addonSections = tryToGetAddon(syntaxElementInfo, "Section")?.sections ?: continue
             addSyntax(addonSections, GenerateSyntax.generateSyntaxFromSyntaxElementInfo(syntaxElementInfo, sender))
         }
 
         // Structures
         for (syntaxElementInfo in Skript.getStructures()) {
-            val addonStructures = getAddon(syntaxElementInfo)?.structures ?: continue
+            val addonStructures = tryToGetAddon(syntaxElementInfo, "Structure")?.structures ?: continue
             addSyntax(addonStructures, GenerateSyntax.generateSyntaxFromSyntaxElementInfo(syntaxElementInfo, sender))
         }
 
         // Error Check Each Addon! (No id collisions)
-        for (addon in addonMap.keys){
-            val addonInfo = addonMap[addon] ?: continue
+        for (addon in addonsByPackage.keys){
+            val addonInfo = addonsByPackage[addon] ?: continue
             val idSet : MutableSet<String> = mutableSetOf()
             // Get results from test and attempt merge
             attemptIDMerge(addonInfo.events, idCollisionTest(idSet, addonInfo.events, addon))
@@ -177,7 +203,7 @@ class BuildDocs(private val instance: JavaPlugin, private val sender: CommandSen
         } else
             docsDir.mkdirs()
         // Done, now let's write them all into files
-        for (addon in addonMap.values) {
+        for (addon in addonsByPackage.values) {
             addon.sortLists()
             val file = File(docsDir, "${addon.name}.${fileType.extension}")
             if (!file.exists()) {
@@ -192,6 +218,8 @@ class BuildDocs(private val instance: JavaPlugin, private val sender: CommandSen
                 io.printStackTrace()
             }
         }
+
+        printAllUnattributedSyntax()
 
         sender?.sendMessage("[" + ChatColor.DARK_AQUA + "Skript Hub Docs Tool"
                 + ChatColor.RESET + "] " + ChatColor.GREEN + "Docs have been generated!")
@@ -292,60 +320,129 @@ class BuildDocs(private val instance: JavaPlugin, private val sender: CommandSen
         list.add(syntax)
     }
 
+    private fun getAddon(function: SkriptFunction<*>): AddonData? {
+        // DefaultFunctions are all instances of Skript's DefaultFunctionImpl, but they record the addon that built them.
+        if (function is DefaultFunction<*>) {
+            return addonsByOriginName[function.source().name()]
+        }
+        // JavaFunction and SimpleJavaFunction are abstract, so every JavaFunction is a subclass declared by the
+        // registering addon.
+        return getAddon(function.javaClass)
+    }
+
     private fun getAddon(info: ClassInfo<*>): AddonData? {
-        return when {
-            info.parser != null -> getAddon(info.parser!!::class.java)
-            info.serializer != null -> getAddon(info.serializer!!::class.java)
-            info.changer != null -> getAddon(info.changer!!::class.java)
-            else -> getAddon(info.javaClass)
+        val skriptAddonData = addonsByOriginName[skriptOriginName]
+        // Get a types parser, serializer and changer class
+        val handlers = listOfNotNull<Class<*>>(info.parser?.javaClass, info.serializer?.javaClass, info.changer?.javaClass)
+
+        // Addons often use Skript's helpers (EnumClassInfo, EnumParser, EnumSerializer, ...), so a single class that resolves
+        // to Skript doesn't mean the Type is part of Skript. Instead look through the parser, serializer, changer and 
+        // ClassInfo (both the class the type represents "info.c" and the class of info itself) to find the first item
+        // that doesn't belong to Skript.
+
+        var mightBePartOfSkript = false
+        for (candidate in handlers + listOf(info.javaClass, info.c)) {
+            val addon = getAddon(candidate) ?: continue
+            if (addon !== skriptAddonData) {
+                return addon
+            }
+
+            // info.javaClass is ClassInfo or one of Skript's subclasses for almost every type, so it's not a good signal.
+            if (candidate != info.javaClass) {
+                mightBePartOfSkript = true
+            }
+        }
+
+        // Types with no handlers are attributed to Skript.
+        if (mightBePartOfSkript || handlers.isEmpty()) {
+            return skriptAddonData
+        }
+
+        return null
+    }
+
+    private fun tryToGetAddon(info: SyntaxElementInfo<*>, syntaxType: String): AddonData? {
+        val addon = getAddon(info)
+        if (addon == null) {
+            val syntaxName = if (info is SkriptEventInfo<*>) info.name else info.getElementClass().simpleName
+            recordUnattributedSyntax(syntaxType, syntaxName, getOriginName(info), info.getElementClass())
+        }
+        return addon
+    }
+
+    private fun recordUnattributedSyntax(syntaxType: String, syntaxName: String, originName: String?, source: Class<*>) {
+        // SKR addons are documented separately, so skip their syntax.
+        if (originName != null && originName in skrAddonNames)
+            return
+        if (skrAddonPackages.any { source.name.startsWith(it) })
+            return
+        unattributedSyntax.add("$syntaxType '$syntaxName' (${source.name}, origin: ${originName ?: "unknown"})")
+    }
+
+    private fun printAllUnattributedSyntax() {
+        if (unattributedSyntax.isEmpty())
+            return
+        sender?.sendMessage("[" + ChatColor.DARK_AQUA + "Skript Hub Docs Tool"
+                + ChatColor.RESET + "] " + ChatColor.GOLD + "${unattributedSyntax.size} syntax element(s) could not be "
+                + "matched to an addon and were left out:")
+        for (entry in unattributedSyntax) {
+            sender?.sendMessage(ChatColor.GOLD.toString() + " - " + entry)
         }
     }
 
+    private fun getOriginName(info: SyntaxElementInfo<*>): String? {
+        return (info.origin() as? Origin.AddonOrigin)?.name()
+    }
+
     private fun getAddon(skriptEventInfo: SyntaxElementInfo<*>): AddonData? {
+        val originName = getOriginName(skriptEventInfo)
+
+        // Origin name is the most accurate way to identify the providing addon outside Skript. However, Skript
+        // will assign syntax registered with an unknown origin to Skript, which means we need to do the additional
+        // checks below before confirming it belongs to Skript and not another addon.
+        if (originName != null && originName != skriptOriginName) {
+            val addonByOrigin = addonsByOriginName[originName]
+            if (addonByOrigin != null) {
+                return addonByOrigin
+            }
+        }
 
         var name = skriptEventInfo.getElementClass().`package`.name
-        // var testName = skriptEventInfo.getElementClass().packageName
 
         if (name == "ch.njol.skript.lang.util") {
-            // Used Simple event or expression registration
+            // Syntax was registered with a shared class such as SimpleEvent, so the syntax element class can't tell us
+            // which addon this belongs to. With a Skript origin there is nothing more specific to go on.
+            if (originName == skriptOriginName) {
+                return addonsByOriginName[skriptOriginName]
+            }
+
+            // Fallback for Skript versions without origins, where originClassPath is the registering class
             name = skriptEventInfo.originClassPath
         }
 
         // Check to see if we need to remap the package to the addon root package.
-        val mappedPackageNode = addonPackageMap.entries.firstOrNull { name.startsWith(it.key) }
+        val mappedPackageNode = packageRemaps.entries.firstOrNull { name.startsWith(it.key) }
         if (mappedPackageNode != null) {
             name = mappedPackageNode.value
         }
 
-        // DEBUG
-//        sender?.sendMessage("[" + ChatColor.DARK_AQUA + "Skript Hub Docs Tool"
-//                + ChatColor.RESET + "] " + ChatColor.YELLOW + "Calced Package Name: " + ChatColor.BLUE + "$name")
-//        val originClassPathName = skriptEventInfo.originClassPath
-//        sender?.sendMessage("[" + ChatColor.DARK_AQUA + "Skript Hub Docs Tool"
-//                + ChatColor.RESET + "] " + ChatColor.YELLOW + "originClassPath: " + ChatColor.GREEN + "$originClassPathName")
-//        sender?.sendMessage("[" + ChatColor.DARK_AQUA + "Skript Hub Docs Tool"
-//                + ChatColor.RESET + "] " + ChatColor.YELLOW + "Test Package Name: " + ChatColor.GREEN + "$testName")
-//        val patterntest = skriptEventInfo.patterns[0]
-//        sender?.sendMessage("[" + ChatColor.DARK_AQUA + "Skript Hub Docs Tool"
-//                + ChatColor.RESET + "] " + ChatColor.YELLOW + "First Pattern: " + ChatColor.LIGHT_PURPLE + "$patterntest")
-
         // If null, bail and throw error
-        return addonMap.entries
+        return addonsByPackage.entries
                 .firstOrNull { name.startsWith(it.key) }
                 ?.value
     }
 
     private fun getAddon(classObj: Class<*>): AddonData? {
-        var name = classObj.`package`.name
+        var name = classObj.packageName
         // If null, bail and throw error
 
         // Check to see if we need to remap the package to the addon root package.
-        val mappedPackageNode = addonPackageMap.entries.firstOrNull { name.startsWith(it.key) }
+        val mappedPackageNode = packageRemaps.entries.firstOrNull { name.startsWith(it.key) }
         if (mappedPackageNode != null) {
             name = mappedPackageNode.value
         }
 
-        return addonMap.entries
+        return addonsByPackage.entries
                 .firstOrNull { name.startsWith(it.key) }
                 ?.value
     }
